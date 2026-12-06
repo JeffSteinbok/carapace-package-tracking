@@ -7,7 +7,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { join } from "node:path";
-import { mkdirSync, existsSync, unlinkSync, rmdirSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
+import { mkdirSync, existsSync, unlinkSync, rmdirSync, writeFileSync, readFileSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
 
 // ---------------------------------------------------------------------------
 // Mock node:os so we can redirect homedir for storage tests
@@ -399,14 +399,69 @@ describe("get_package_status", () => {
     expect(parsed).toMatchObject({ error: expect.stringContaining("tracking_number") });
   });
 
-  it("returns error when provider cannot fulfill request", async () => {
-    const { api } = await loadPlugin();
-    const result = await api.tools["get_package_status"].execute("id", {
-      tracking_number: "1Z999AA10123456784",
+  describe("carrier lookups", () => {
+    let testDir: string;
+
+    beforeEach(async () => {
+      const os = await import("node:os");
+      testDir = mkdtempSync(join(os.tmpdir(), "package-status-"));
+      vi.mocked(os.homedir).mockReturnValue(testDir);
     });
-    const parsed = parseResult(result);
-    // Built-in providers are registered via lazy init but may fail (e.g. missing python3)
-    expect(parsed).toHaveProperty("error");
+
+    afterEach(() => {
+      rmSync(testDir, { recursive: true, force: true });
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      ["1Z999AA10123456784", "UPS", "www.ups.com"],
+      ["9400000000000000000000", "USPS", "tools.usps.com"],
+    ])("returns saved status for %s", async (number, carrier, host) => {
+      const { addPackage } = await import("../src/lib/storage.js");
+      addPackage(number, carrier, "", { status: "In transit" });
+      const { api } = await loadPlugin();
+
+      const result = await api.tools.get_package_status.execute("id", { tracking_number: number });
+      expect(parseResult(result)).toMatchObject({
+        tracking_number: number,
+        carrier,
+        status: "In transit",
+        status_source: "saved",
+        url: expect.stringContaining(host),
+        hint: expect.stringContaining("Ardia browser"),
+      });
+    });
+
+    it("explains missing UPS status", async () => {
+      const { api } = await loadPlugin();
+      const result = await api.tools.get_package_status.execute("id", {
+        tracking_number: "1Z999AA10123456784",
+      });
+      expect(parseResult(result)).toMatchObject({
+        status: null,
+        status_source: "unavailable",
+        hint: expect.stringContaining("Ardia browser"),
+      });
+    });
+
+    it("falls back when the FedEx API throws", async () => {
+      const { fedexApiProvider } = await import("../src/plugin/providers/fedex-api.js");
+      const lookup = vi.spyOn(fedexApiProvider, "getStatus").mockRejectedValue(new Error("API down"));
+      const { addPackage } = await import("../src/lib/storage.js");
+      addPackage("123456789012", "FedEx", "", { status: "Out for delivery" });
+      const { api } = await loadPlugin();
+
+      const result = await api.tools.get_package_status.execute("id", { tracking_number: "123456789012" });
+      expect(lookup).toHaveBeenCalledWith("123456789012", "FedEx");
+      expect(parseResult(result)).toMatchObject({
+        carrier: "FedEx",
+        status: "Out for delivery",
+        status_source: "saved",
+        url: "https://www.fedex.com/fedextrack/?trknbr=123456789012",
+        hint: expect.stringContaining("Ardia browser"),
+      });
+    });
   });
 });
 
@@ -555,6 +610,64 @@ describe("mail action scanning priority", () => {
     const ctx = { envelope: upsEnvelope, logger: () => {} } as unknown as import("carapace-mail-runtime").ActionContext;
     expect(await action(ctx, {})).toHaveLength(1);
     expect(await action(ctx, {})).toHaveLength(0);
+  });
+
+  it("updates saved status from a shipping email", async () => {
+    const { scanAndAddPackages } = await import("../src/plugin/mail-action.js");
+    const { getPackage } = await import("../src/lib/storage.js");
+    const options = { accountLabel: "test-account", logger: () => {} };
+    await scanAndAddPackages(upsEnvelope, options);
+    expect(getPackage("1Z999AA10123456784")).toMatchObject({ status: "In transit" });
+    await scanAndAddPackages({ ...upsEnvelope, subject: "Your package is out for delivery" }, options);
+    expect(getPackage("1Z999AA10123456784")).toMatchObject({ status: "Out for delivery" });
+  });
+
+  it("preserves the latest saved status when older shipping mail is replayed", async () => {
+    const { scanAndAddPackages } = await import("../src/plugin/mail-action.js");
+    const { getPackage } = await import("../src/lib/storage.js");
+    const options = { accountLabel: "test-account", logger: () => {} };
+    const receivedAt = "2026-12-06T20:00:00.000Z";
+    await scanAndAddPackages({
+      ...upsEnvelope,
+      subject: "Your package is out for delivery",
+      received_at: receivedAt,
+    }, options);
+    await scanAndAddPackages({
+      ...upsEnvelope,
+      received_at: "2026-12-05T20:00:00.000Z",
+    }, options);
+    expect(getPackage("1Z999AA10123456784")).toMatchObject({
+      status: "Out for delivery",
+      status_at: receivedAt,
+    });
+  });
+
+  it.each([false, true])("prefers newer in-transit mail regardless of arrival order (reverse: %s)", async (reverse) => {
+    const { scanAndAddPackages } = await import("../src/plugin/mail-action.js");
+    const { getPackage } = await import("../src/lib/storage.js");
+    const options = { accountLabel: "test-account", logger: () => {} };
+    const receivedAt = "2026-12-06T20:00:00.000Z";
+    const emails = [
+      {
+        ...upsEnvelope,
+        subject: "Your package is out for delivery",
+        received_at: "2026-12-05T20:00:00.000Z",
+      },
+      { ...upsEnvelope, received_at: receivedAt },
+    ];
+    if (reverse) emails.reverse();
+    for (const email of emails) await scanAndAddPackages(email, options);
+    expect(getPackage("1Z999AA10123456784")).toMatchObject({
+      status: "In transit",
+      status_at: receivedAt,
+    });
+  });
+
+  it("rejects a delivery email when package storage is corrupt", async () => {
+    const { scanAndRemoveDelivered } = await import("../src/plugin/mail-action.js");
+    writeFileSync(jsonPath, "invalid JSON");
+    await expect(scanAndRemoveDelivered(upsEnvelope, { logger: () => {} }))
+      .rejects.toThrow("unreadable or corrupt");
   });
 
   it("logs untracked deliveries as ignored, not as a failure", async () => {

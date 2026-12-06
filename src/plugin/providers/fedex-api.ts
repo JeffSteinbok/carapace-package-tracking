@@ -229,7 +229,7 @@ function parseTrackResult(
   return {
     tracking_number: trackingNumber,
     carrier: "FedEx",
-    status: status?.statusByLocale ?? status?.description ?? "Unknown",
+    status: status?.statusByLocale?.trim() || status?.description?.trim() || "Unknown",
     delivered,
     last_update: lastUpdate,
     description: description || null,
@@ -253,7 +253,6 @@ export const fedexApiProvider: CarrierStatusProvider = {
   ): Promise<CarrierStatusResult | null> {
     const config = getConfig();
     if (!config) {
-      // No API keys — fall through to Camoufox provider
       return null;
     }
 
@@ -298,6 +297,8 @@ export const fedexApiProvider: CarrierStatusProvider = {
       );
       return null;
     }
+
+    if (!trackResult.latestStatusDetail?.statusByLocale?.trim() && !trackResult.latestStatusDetail?.description?.trim()) return null;
 
     return parseTrackResult(trackingNumber, trackResult);
   },
