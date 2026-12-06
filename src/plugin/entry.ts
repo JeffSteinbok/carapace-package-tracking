@@ -7,18 +7,16 @@
 
 import { definePlugin } from "carapace-plugin-sdk";
 import { Type } from "@sinclair/typebox";
-import { detectCarrier, getTrackingUrl } from "../lib/carriers.js";
+import { detectCarrier, getTrackingUrl, normalizeCarrier } from "../lib/carriers.js";
 import { getPackage, addPackage, removePackage, listPackages } from "../lib/storage.js";
 import { scanTextForTrackingNumbers } from "../lib/scanning.js";
 import { statusRegistry } from "../lib/status.js";
 import { loadProviders } from "./config.js";
 
 // Lazy-init providers on first status lookup (workaround until SDK exposes lifecycle hooks)
-let _providersLoaded = false;
-async function ensureProviders(config?: { status_providers?: string[] }): Promise<void> {
-  if (_providersLoaded) return;
-  _providersLoaded = true;
-  await loadProviders(config?.status_providers ?? []);
+let providersLoaded: Promise<void> | undefined;
+function ensureProviders(config?: { status_providers?: string[] }): Promise<void> {
+  return providersLoaded ??= loadProviders(config?.status_providers ?? []);
 }
 
 export const createEntry = definePlugin({
@@ -165,13 +163,13 @@ export const createEntry = definePlugin({
     }),
 
     // -----------------------------------------------------------------
-    // get_package_status — live carrier status
+    // get_package_status — carrier or saved status
     // -----------------------------------------------------------------
     tool({
       name: "get_package_status",
       label: "Get Package Status",
       description:
-        "Get live carrier status for a tracking number. Requires carrier status providers to be configured.",
+        "Get a package’s saved status and tracking link, or live status when a carrier provider is available.",
       parameters: Type.Object({
         tracking_number: Type.String({
           description: "Package tracking number to check status for",
@@ -183,20 +181,37 @@ export const createEntry = definePlugin({
         ),
       }),
       execute: async ({ tracking_number, carrier }, config) => {
-        const trackingNumber = (tracking_number ?? "").trim();
+        const trackingNumber = (tracking_number ?? "").trim().toUpperCase();
         if (!trackingNumber) return { error: "tracking_number is required" };
 
-        await ensureProviders(config);
-
-        if (!statusRegistry.hasProviders) {
-          return { error: "No carrier status providers are registered. Configure status_providers in plugin config." };
+        const saved = getPackage(trackingNumber);
+        const resolvedCarrier = normalizeCarrier(
+          carrier ?? (typeof saved.carrier === "string" ? saved.carrier : undefined),
+          trackingNumber,
+        );
+        if (!resolvedCarrier) {
+          return { error: `Could not detect carrier for tracking number: ${trackingNumber}` };
         }
 
-        const result = await statusRegistry.getStatus(trackingNumber, carrier);
-        if (!result) {
-          return { error: `No status provider available for tracking number: ${trackingNumber}` };
+        if (resolvedCarrier !== "USPS" && resolvedCarrier !== "UPS") {
+          await ensureProviders(config);
+          const live = await statusRegistry.getStatus(trackingNumber, resolvedCarrier);
+          if (live) return live;
         }
-        return result as unknown as Record<string, unknown>;
+
+        const url = getTrackingUrl(trackingNumber, resolvedCarrier);
+        const hasSavedStatus = typeof saved.status === "string" && saved.status.trim() !== "";
+        return {
+          ...("error" in saved ? {} : saved),
+          tracking_number: trackingNumber,
+          carrier: resolvedCarrier,
+          url,
+          status: hasSavedStatus ? saved.status : null,
+          status_source: hasSavedStatus ? "saved" : "unavailable",
+          hint: url
+            ? "Live status is unavailable from this tool. Octo can open the tracking URL in the Ardia browser for an on-demand carrier check."
+            : "Live status is unavailable from this tool, and no tracking URL is known for this carrier.",
+        };
       },
     }),
   ],

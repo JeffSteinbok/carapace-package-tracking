@@ -38,7 +38,6 @@
   },
   "files": [
     "dist",
-    "python/**/*.py",
     "openclaw.plugin.json",
     "README.md",
     "LICENSE"

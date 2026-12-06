@@ -20,7 +20,7 @@ import type {
   MailEnvelope,
 } from "carapace-mail-runtime";
 import { detectCarrier } from "../lib/carriers.js";
-import { addPackage, removePackage } from "../lib/storage.js";
+import { addPackage, recordDeliveryEmail } from "../lib/storage.js";
 import { scanTextForTrackingNumbers, extractTrackingFromUrls } from "../lib/scanning.js";
 
 // ---------------------------------------------------------------------------
@@ -162,15 +162,25 @@ export async function scanAndAddPackages(
       ? shipToMatch[1].replace(/<[^>]+>/g, "").trim().split(/\n/)[0].trim()
       : null;
 
+    const status = /\b(?:not|never)\b|n['’]t\b/i.test(subject) ? undefined
+      : /\b(?:is|are) out for delivery\b|^out for delivery\b/i.test(subject) ? "Out for delivery"
+      : /\b(?:has shipped|have shipped|was shipped|is in transit|is on the way)\b/i.test(subject) ? "In transit"
+      : undefined;
+
+    const receivedAt = Date.parse(envelope.received_at ?? "");
+
     const added: Array<{ trackingNumber: string; carrier: string; label: string }> = [];
     for (const trackingInfo of found) {
       const { tracking_number: trackingNumber, carrier } = trackingInfo;
       const labelBase = recipientHint ?? (senderName || senderEmail);
       const label = `${options.accountLabel}: ${labelBase} — ${subject.slice(0, 40)}`;
-      const result = addPackage(trackingNumber, carrier, label);
-      if ("error" in result) {
-        options.logger(`warn: failed to add package ${trackingNumber}: ${result["error"]}`);
+      const result = addPackage(trackingNumber, carrier, label, undefined, { receivedAt, status });
+      if (result.ignored) {
+        options.logger(`stale shipping email for ${trackingNumber} — ignoring`);
         continue;
+      }
+      if ("error" in result) {
+        throw new Error(`Failed to add package ${trackingNumber}: ${result.error}`);
       }
       if (result["already_tracked"]) {
         options.logger(`package already tracked: ${trackingNumber} (${carrier}) — not re-announcing`);
@@ -183,7 +193,7 @@ export async function scanAndAddPackages(
     return added;
   } catch (exc) {
     options.logger(`error: package tracking failed: ${exc}`);
-    return [];
+    throw exc;
   }
 }
 
@@ -206,24 +216,25 @@ export async function scanAndRemoveDelivered(
       return [];
     }
 
+    const receivedAt = Date.parse(envelope.received_at ?? "");
     const removed: Array<{ trackingNumber: string; carrier: string }> = [];
     for (const trackingInfo of found) {
       const { tracking_number: trackingNumber, carrier } = trackingInfo;
-      const result = removePackage(trackingNumber);
-      if ((result as Record<string, unknown>)["success"]) {
+      const result = recordDeliveryEmail(trackingNumber, receivedAt);
+      if (result === "removed") {
         removed.push({ trackingNumber, carrier });
         options.logger(`✅ removed delivered package: ${trackingNumber} (${carrier})`);
-      } else if (String((result as Record<string, unknown>)["error"] ?? "").startsWith("Package not found")) {
+      } else if (result === "untracked") {
         options.logger(`delivery notice for untracked package: ${trackingNumber} — ignoring`);
       } else {
-        options.logger(`warn: failed to remove ${trackingNumber}: ${JSON.stringify(result)}`);
+        options.logger(`stale delivery email for ${trackingNumber} — ignoring`);
       }
     }
 
     return removed;
   } catch (exc) {
     options.logger(`error: delivery removal failed: ${exc}`);
-    return [];
+    throw exc;
   }
 }
 

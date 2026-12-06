@@ -1,7 +1,8 @@
 /**
  * Package storage — persists tracked packages to ~/.openclaw/package_tracking.json.
  *
- * Wire-compatible with the Python version.
+ * Active records retain their existing format. Delivered mail records are
+ * kept as timestamps keyed by tracking number in the same atomic file.
  */
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync, unlinkSync } from "node:fs";
@@ -24,6 +25,26 @@ export interface TrackedPackage {
   [key: string]: unknown;
 }
 
+interface DeliveryTombstone {
+  delivered_email_at: string;
+}
+
+type PackageStore = Record<string, TrackedPackage | DeliveryTombstone>;
+const DELIVERY_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
+function isTombstone(record: TrackedPackage | DeliveryTombstone): record is DeliveryTombstone {
+  return !("tracking_number" in record) && "delivered_email_at" in record;
+}
+
+function emailTime(value: unknown): number {
+  return typeof value === "string" ? Date.parse(value) : NaN;
+}
+
+function isOlderEmail(receivedAt: number, previousAt: number): boolean {
+  return Number.isFinite(previousAt) &&
+    (!Number.isFinite(receivedAt) || receivedAt < previousAt);
+}
+
 // ---------------------------------------------------------------------------
 // Storage helpers
 // ---------------------------------------------------------------------------
@@ -38,9 +59,9 @@ function getStoragePath(): string {
  * Load the package map. A missing file is an empty list; an unreadable or
  * unparseable file throws, so callers never save an empty map over real data.
  */
-function loadPackages(): Record<string, TrackedPackage> {
+function loadPackages(): PackageStore {
   const path = getStoragePath();
-  if (!existsSync(path)) return {};
+  if (!existsSync(path)) return Object.create(null) as PackageStore;
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, "utf-8"));
@@ -50,7 +71,14 @@ function loadPackages(): Record<string, TrackedPackage> {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`Package storage at ${path} is not a JSON object; refusing to continue`);
   }
-  return parsed as Record<string, TrackedPackage>;
+  const packages = Object.assign(Object.create(null) as PackageStore, parsed);
+  const cutoff = Date.now() - DELIVERY_RETENTION_MS;
+  for (const [number, record] of Object.entries(packages)) {
+    if (isTombstone(record) && emailTime(record.delivered_email_at) < cutoff) {
+      delete packages[number];
+    }
+  }
+  return packages;
 }
 
 /**
@@ -58,7 +86,7 @@ function loadPackages(): Record<string, TrackedPackage> {
  * a concurrent reader (another process) sees either the old or the new file,
  * never a partial one.
  */
-function savePackages(packages: Record<string, TrackedPackage>): void {
+function savePackages(packages: PackageStore): void {
   const path = getStoragePath();
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
@@ -93,6 +121,7 @@ export function addPackage(
   carrier?: string | null,
   label?: string | null,
   extra?: Record<string, unknown> | null,
+  shippingEmail?: { receivedAt: number; status?: string },
 ): Record<string, unknown> {
   const upper = trackingNumber.trim().toUpperCase();
   if (!upper) return { error: "tracking_number is required" };
@@ -105,7 +134,28 @@ export function addPackage(
   const url = getTrackingUrl(upper, resolvedCarrier) ?? "";
 
   const packages = loadPackages();
-  const existing = packages[upper];
+  const record = packages[upper];
+  const existing = record && !isTombstone(record) ? record : undefined;
+  if (shippingEmail) {
+    const { receivedAt, status } = shippingEmail;
+    const deliveredAt = record && isTombstone(record) ? emailTime(record.delivered_email_at) : NaN;
+    if (isOlderEmail(receivedAt, deliveredAt) || receivedAt === deliveredAt) {
+      return { ignored: true };
+    }
+
+    const previousStatusAt = emailTime(existing?.status_at);
+    if (isOlderEmail(receivedAt, emailTime(existing?.shipping_email_at)) ||
+        isOlderEmail(receivedAt, previousStatusAt)) {
+      return { ignored: true };
+    }
+
+    const timestamp = Number.isFinite(receivedAt) ? new Date(receivedAt).toISOString() : null;
+    const sameFreshness = receivedAt === previousStatusAt ||
+      (!Number.isFinite(receivedAt) && !Number.isFinite(previousStatusAt));
+    const losesTie = sameFreshness && existing?.status === "Out for delivery" && status === "In transit";
+    extra = { ...extra, shipping_email_at: timestamp };
+    if (status && !losesTie) Object.assign(extra, { status, status_at: timestamp });
+  }
   if (existing) {
     packages[upper] = {
       ...existing,
@@ -132,6 +182,31 @@ export function addPackage(
   return packages[upper];
 }
 
+/**
+ * Apply delivery mail and write the tombstone in the same save. Delivery
+ * wins timestamp ties with shipping mail.
+ */
+export function recordDeliveryEmail(trackingNumber: string, receivedAt: number): "removed" | "untracked" | "stale" {
+  const upper = trackingNumber.trim().toUpperCase();
+  const packages = loadPackages();
+  const record = packages[upper];
+  const tombstone = record && isTombstone(record) ? record : undefined;
+  const existing = record && !isTombstone(record) ? record : undefined;
+
+  const deliveredAt = emailTime(tombstone?.delivered_email_at);
+  if (isOlderEmail(receivedAt, deliveredAt) || receivedAt === deliveredAt ||
+      isOlderEmail(receivedAt, emailTime(existing?.shipping_email_at)) ||
+      isOlderEmail(receivedAt, emailTime(existing?.status_at))) {
+    return "stale";
+  }
+
+  packages[upper] = {
+    delivered_email_at: new Date(Number.isFinite(receivedAt) ? receivedAt : Date.now()).toISOString(),
+  };
+  savePackages(packages);
+  return existing ? "removed" : "untracked";
+}
+
 export function removePackage(
   trackingNumber: string,
 ): Record<string, unknown> {
@@ -139,7 +214,7 @@ export function removePackage(
   if (!upper) return { error: "tracking_number is required" };
 
   const packages = loadPackages();
-  if (!(upper in packages)) {
+  if (!packages[upper] || isTombstone(packages[upper])) {
     return { error: `Package not found: ${upper}` };
   }
 
@@ -153,7 +228,7 @@ export function listPackages(): {
   count: number;
 } {
   const packages = loadPackages();
-  const values = Object.values(packages);
+  const values = Object.values(packages).filter((record): record is TrackedPackage => !isTombstone(record));
   return { packages: values, count: values.length };
 }
 
@@ -164,9 +239,10 @@ export function getPackage(
   if (!upper) return { error: "tracking_number is required" };
 
   const packages = loadPackages();
-  if (!(upper in packages)) {
+  const record = packages[upper];
+  if (!record || isTombstone(record)) {
     return { error: `Package not found: ${upper}` };
   }
 
-  return packages[upper];
+  return record;
 }
