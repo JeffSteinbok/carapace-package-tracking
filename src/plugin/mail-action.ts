@@ -162,15 +162,19 @@ export async function scanAndAddPackages(
       ? shipToMatch[1].replace(/<[^>]+>/g, "").trim().split(/\n/)[0].trim()
       : null;
 
+    const status = /\b(?:not|never)\b|n['’]t\b/i.test(subject) ? undefined
+      : /\b(?:is|are) out for delivery\b|^out for delivery\b/i.test(subject) ? "Out for delivery"
+      : /\b(?:has shipped|have shipped|was shipped|is in transit|is on the way)\b/i.test(subject) ? "In transit"
+      : undefined;
+
     const added: Array<{ trackingNumber: string; carrier: string; label: string }> = [];
     for (const trackingInfo of found) {
       const { tracking_number: trackingNumber, carrier } = trackingInfo;
       const labelBase = recipientHint ?? (senderName || senderEmail);
       const label = `${options.accountLabel}: ${labelBase} — ${subject.slice(0, 40)}`;
-      const result = addPackage(trackingNumber, carrier, label);
+      const result = addPackage(trackingNumber, carrier, label, status ? { status } : undefined);
       if ("error" in result) {
-        options.logger(`warn: failed to add package ${trackingNumber}: ${result["error"]}`);
-        continue;
+        throw new Error(`Failed to add package ${trackingNumber}: ${result.error}`);
       }
       if (result["already_tracked"]) {
         options.logger(`package already tracked: ${trackingNumber} (${carrier}) — not re-announcing`);
@@ -183,7 +187,7 @@ export async function scanAndAddPackages(
     return added;
   } catch (exc) {
     options.logger(`error: package tracking failed: ${exc}`);
-    return [];
+    throw exc;
   }
 }
 
@@ -216,14 +220,14 @@ export async function scanAndRemoveDelivered(
       } else if (String((result as Record<string, unknown>)["error"] ?? "").startsWith("Package not found")) {
         options.logger(`delivery notice for untracked package: ${trackingNumber} — ignoring`);
       } else {
-        options.logger(`warn: failed to remove ${trackingNumber}: ${JSON.stringify(result)}`);
+        throw new Error(`Failed to remove ${trackingNumber}: ${result.error}`);
       }
     }
 
     return removed;
   } catch (exc) {
     options.logger(`error: delivery removal failed: ${exc}`);
-    return [];
+    throw exc;
   }
 }
 

@@ -140,12 +140,12 @@ export function getTrackingUrl(
   const carrierUpper = resolvedCarrier.toUpperCase();
   for (const info of CARRIER_PATTERNS) {
     if (info.name.toUpperCase() === carrierUpper) {
-      return info.url_template.replace("{tracking_number}", upper);
+      return info.url_template.replace("{tracking_number}", encodeURIComponent(upper));
     }
   }
   for (const [name, template] of Object.entries(EXTRA_CARRIER_URL_TEMPLATES)) {
     if (name.toUpperCase() === carrierUpper) {
-      return template.replace("{tracking_number}", upper);
+      return template.replace("{tracking_number}", encodeURIComponent(upper));
     }
   }
   return null;
