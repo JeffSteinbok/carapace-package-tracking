@@ -20,7 +20,7 @@ import type {
   MailEnvelope,
 } from "carapace-mail-runtime";
 import { detectCarrier } from "../lib/carriers.js";
-import { addPackage, getPackage, removePackage } from "../lib/storage.js";
+import { addPackage, recordDeliveryEmail } from "../lib/storage.js";
 import { scanTextForTrackingNumbers, extractTrackingFromUrls } from "../lib/scanning.js";
 
 // ---------------------------------------------------------------------------
@@ -174,17 +174,11 @@ export async function scanAndAddPackages(
       const { tracking_number: trackingNumber, carrier } = trackingInfo;
       const labelBase = recipientHint ?? (senderName || senderEmail);
       const label = `${options.accountLabel}: ${labelBase} — ${subject.slice(0, 40)}`;
-      const previous = status ? getPackage(trackingNumber) : {};
-      const previousStatusAt = typeof previous.status_at === "string" ? Date.parse(previous.status_at) : NaN;
-      const isOlder = Number.isFinite(previousStatusAt) &&
-        (!Number.isFinite(receivedAt) || receivedAt < previousStatusAt);
-      const sameFreshness = receivedAt === previousStatusAt ||
-        (!Number.isFinite(receivedAt) && !Number.isFinite(previousStatusAt));
-      const losesTie = sameFreshness && previous.status === "Out for delivery" && status === "In transit";
-      const statusUpdate = status && !isOlder && !losesTie
-        ? { status, status_at: Number.isFinite(receivedAt) ? new Date(receivedAt).toISOString() : null }
-        : undefined;
-      const result = addPackage(trackingNumber, carrier, label, statusUpdate);
+      const result = addPackage(trackingNumber, carrier, label, undefined, { receivedAt, status });
+      if (result.ignored) {
+        options.logger(`stale shipping email for ${trackingNumber} — ignoring`);
+        continue;
+      }
       if ("error" in result) {
         throw new Error(`Failed to add package ${trackingNumber}: ${result.error}`);
       }
@@ -222,17 +216,18 @@ export async function scanAndRemoveDelivered(
       return [];
     }
 
+    const receivedAt = Date.parse(envelope.received_at ?? "");
     const removed: Array<{ trackingNumber: string; carrier: string }> = [];
     for (const trackingInfo of found) {
       const { tracking_number: trackingNumber, carrier } = trackingInfo;
-      const result = removePackage(trackingNumber);
-      if ((result as Record<string, unknown>)["success"]) {
+      const result = recordDeliveryEmail(trackingNumber, receivedAt);
+      if (result === "removed") {
         removed.push({ trackingNumber, carrier });
         options.logger(`✅ removed delivered package: ${trackingNumber} (${carrier})`);
-      } else if (String((result as Record<string, unknown>)["error"] ?? "").startsWith("Package not found")) {
+      } else if (result === "untracked") {
         options.logger(`delivery notice for untracked package: ${trackingNumber} — ignoring`);
       } else {
-        throw new Error(`Failed to remove ${trackingNumber}: ${result.error}`);
+        options.logger(`stale delivery email for ${trackingNumber} — ignoring`);
       }
     }
 

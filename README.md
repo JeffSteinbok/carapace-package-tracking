@@ -55,7 +55,7 @@ registerDetectTracking(registry, {
 
 ## Package Status
 
-Shipping email can add packages and save recognized in-transit or out-for-delivery updates through the `detect_tracking` mail action. Delivery email removes completed packages from the active list and produces a delivery notification.
+Shipping email can add packages and save recognized in-transit or out-for-delivery updates through the `detect_tracking` mail action. Delivery email removes completed packages from the active list and produces a delivery notification. The plugin retains delivery timestamps for 90 days to suppress replayed shipping and delivery mail.
 
 For USPS and UPS, `get_package_status` returns the saved status, when available, and the carrier's tracking URL. It identifies saved status explicitly and explains how Octo can open the link in Ardia for an on-demand carrier check. When status has not been saved, the tool returns `status: null` with `status_source: "unavailable"`.
 

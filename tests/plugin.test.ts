@@ -663,6 +663,46 @@ describe("mail action scanning priority", () => {
     });
   });
 
+  it("keeps a delivered package off the list when shipping and delivery mail are replayed", async () => {
+    const { buildDetectTrackingAction } = await import("../src/plugin/mail-action.js");
+    const { getPackage, listPackages } = await import("../src/lib/storage.js");
+    const action = buildDetectTrackingAction({ accountLabelResolver: () => "acct" });
+    const run = (envelope: typeof upsEnvelope) => action({
+      envelope,
+      logger: () => {},
+    } as import("carapace-mail-runtime").ActionContext, {});
+    const shipping = { ...upsEnvelope, received_at: new Date(Date.now() - 60_000).toISOString() };
+    const delivery = { ...upsEnvelope, subject: "Your package was delivered", received_at: new Date().toISOString() };
+
+    expect(await run(shipping)).toHaveLength(1);
+    expect(await run(delivery)).toHaveLength(1);
+    expect(await run(shipping)).toEqual([]);
+    expect(await run(delivery)).toEqual([]);
+    expect(listPackages()).toEqual({ packages: [], count: 0 });
+    expect(getPackage("1Z999AA10123456784")).toHaveProperty("error");
+  });
+
+  it("ignores stale delivery mail for a newer out-for-delivery package", async () => {
+    const { buildDetectTrackingAction } = await import("../src/plugin/mail-action.js");
+    const { getPackage } = await import("../src/lib/storage.js");
+    const action = buildDetectTrackingAction({ accountLabelResolver: () => "acct" });
+    const run = (envelope: typeof upsEnvelope) => action({
+      envelope,
+      logger: () => {},
+    } as import("carapace-mail-runtime").ActionContext, {});
+    const receivedAt = new Date().toISOString();
+    await run({ ...upsEnvelope, subject: "Your package is out for delivery", received_at: receivedAt });
+    expect(await run({
+      ...upsEnvelope,
+      subject: "Your package was delivered",
+      received_at: new Date(Date.now() - 60_000).toISOString(),
+    })).toEqual([]);
+    expect(getPackage("1Z999AA10123456784")).toMatchObject({
+      status: "Out for delivery",
+      status_at: receivedAt,
+    });
+  });
+
   it("rejects a delivery email when package storage is corrupt", async () => {
     const { scanAndRemoveDelivered } = await import("../src/plugin/mail-action.js");
     writeFileSync(jsonPath, "invalid JSON");
