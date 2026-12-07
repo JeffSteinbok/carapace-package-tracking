@@ -9,6 +9,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync, unlinkS
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { getTrackingUrl, normalizeCarrier } from "./carriers.js";
 
 // ---------------------------------------------------------------------------
@@ -59,8 +60,7 @@ function getStoragePath(): string {
  * Load the package map. A missing file is an empty list; an unreadable or
  * unparseable file throws, so callers never save an empty map over real data.
  */
-function loadPackages(): PackageStore {
-  const path = getStoragePath();
+function loadPackages(path = getStoragePath()): PackageStore {
   if (!existsSync(path)) return Object.create(null) as PackageStore;
   let parsed: unknown;
   try {
@@ -86,15 +86,31 @@ function loadPackages(): PackageStore {
  * a concurrent reader (another process) sees either the old or the new file,
  * never a partial one.
  */
-function savePackages(packages: PackageStore): void {
-  const path = getStoragePath();
+function savePackages(path: string, packages: PackageStore): void {
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify(packages, null, 2));
+    writeFileSync(tmp, JSON.stringify(packages, null, 2), { flag: "wx", mode: 0o600 });
     renameSync(tmp, path);
   } catch (e) {
     try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
     throw new Error(`Failed to save packages: ${e}`);
+  }
+}
+
+/**
+ * Use a SQLite write transaction as a cross-process lock for the JSON store.
+ * Closing the connection or losing the process releases the lock. Keep the
+ * lock database in place so all writers always lock the same file.
+ */
+function withPackageStore<T>(update: (packages: PackageStore, save: () => void) => T): T {
+  const path = getStoragePath();
+  const lock = new DatabaseSync(`${path}.lock`);
+  try {
+    lock.exec("PRAGMA busy_timeout = 2000; BEGIN IMMEDIATE");
+    const packages = loadPackages(path);
+    return update(packages, () => savePackages(path, packages));
+  } finally {
+    lock.close();
   }
 }
 
@@ -133,53 +149,54 @@ export function addPackage(
 
   const url = getTrackingUrl(upper, resolvedCarrier) ?? "";
 
-  const packages = loadPackages();
-  const record = packages[upper];
-  const existing = record && !isTombstone(record) ? record : undefined;
-  if (shippingEmail) {
-    const { receivedAt, status } = shippingEmail;
-    const deliveredAt = record && isTombstone(record) ? emailTime(record.delivered_email_at) : NaN;
-    if (isOlderEmail(receivedAt, deliveredAt) || receivedAt === deliveredAt) {
-      return { ignored: true };
+  return withPackageStore((packages, save) => {
+    const record = packages[upper];
+    const existing = record && !isTombstone(record) ? record : undefined;
+    if (shippingEmail) {
+      const { receivedAt, status } = shippingEmail;
+      const deliveredAt = record && isTombstone(record) ? emailTime(record.delivered_email_at) : NaN;
+      if (isOlderEmail(receivedAt, deliveredAt) || receivedAt === deliveredAt) {
+        return { ignored: true };
+      }
+
+      const previousStatusAt = emailTime(existing?.status_at);
+      if (isOlderEmail(receivedAt, emailTime(existing?.shipping_email_at)) ||
+          isOlderEmail(receivedAt, previousStatusAt)) {
+        return { ignored: true };
+      }
+
+      const timestamp = Number.isFinite(receivedAt) ? new Date(receivedAt).toISOString() : null;
+      const sameFreshness = receivedAt === previousStatusAt ||
+        (!Number.isFinite(receivedAt) && !Number.isFinite(previousStatusAt));
+      const losesTie = sameFreshness && existing?.status === "Out for delivery" && status === "In transit";
+      extra = { ...extra, shipping_email_at: timestamp };
+      if (status && !losesTie) Object.assign(extra, { status, status_at: timestamp });
+    }
+    if (existing) {
+      packages[upper] = {
+        ...existing,
+        ...(extra ?? {}),
+        tracking_number: upper,
+        carrier: resolvedCarrier,
+        url: url || existing.url || "",
+        label: existing.label || (label ?? ""),
+        added_at: existing.added_at || getTimestamp(),
+      };
+      save();
+      return { ...packages[upper], already_tracked: true };
     }
 
-    const previousStatusAt = emailTime(existing?.status_at);
-    if (isOlderEmail(receivedAt, emailTime(existing?.shipping_email_at)) ||
-        isOlderEmail(receivedAt, previousStatusAt)) {
-      return { ignored: true };
-    }
-
-    const timestamp = Number.isFinite(receivedAt) ? new Date(receivedAt).toISOString() : null;
-    const sameFreshness = receivedAt === previousStatusAt ||
-      (!Number.isFinite(receivedAt) && !Number.isFinite(previousStatusAt));
-    const losesTie = sameFreshness && existing?.status === "Out for delivery" && status === "In transit";
-    extra = { ...extra, shipping_email_at: timestamp };
-    if (status && !losesTie) Object.assign(extra, { status, status_at: timestamp });
-  }
-  if (existing) {
     packages[upper] = {
-      ...existing,
-      ...(extra ?? {}),
       tracking_number: upper,
       carrier: resolvedCarrier,
-      url: url || existing.url || "",
-      label: existing.label || (label ?? ""),
-      added_at: existing.added_at || getTimestamp(),
+      url,
+      label: label ?? "",
+      added_at: getTimestamp(),
+      ...(extra ?? {}),
     };
-    savePackages(packages);
-    return { ...packages[upper], already_tracked: true };
-  }
-
-  packages[upper] = {
-    tracking_number: upper,
-    carrier: resolvedCarrier,
-    url,
-    label: label ?? "",
-    added_at: getTimestamp(),
-    ...(extra ?? {}),
-  };
-  savePackages(packages);
-  return packages[upper];
+    save();
+    return packages[upper];
+  });
 }
 
 /**
@@ -188,23 +205,24 @@ export function addPackage(
  */
 export function recordDeliveryEmail(trackingNumber: string, receivedAt: number): "removed" | "untracked" | "stale" {
   const upper = trackingNumber.trim().toUpperCase();
-  const packages = loadPackages();
-  const record = packages[upper];
-  const tombstone = record && isTombstone(record) ? record : undefined;
-  const existing = record && !isTombstone(record) ? record : undefined;
+  return withPackageStore((packages, save) => {
+    const record = packages[upper];
+    const tombstone = record && isTombstone(record) ? record : undefined;
+    const existing = record && !isTombstone(record) ? record : undefined;
 
-  const deliveredAt = emailTime(tombstone?.delivered_email_at);
-  if (isOlderEmail(receivedAt, deliveredAt) || receivedAt === deliveredAt ||
-      isOlderEmail(receivedAt, emailTime(existing?.shipping_email_at)) ||
-      isOlderEmail(receivedAt, emailTime(existing?.status_at))) {
-    return "stale";
-  }
+    const deliveredAt = emailTime(tombstone?.delivered_email_at);
+    if (isOlderEmail(receivedAt, deliveredAt) || receivedAt === deliveredAt ||
+        isOlderEmail(receivedAt, emailTime(existing?.shipping_email_at)) ||
+        isOlderEmail(receivedAt, emailTime(existing?.status_at))) {
+      return "stale";
+    }
 
-  packages[upper] = {
-    delivered_email_at: new Date(Number.isFinite(receivedAt) ? receivedAt : Date.now()).toISOString(),
-  };
-  savePackages(packages);
-  return existing ? "removed" : "untracked";
+    packages[upper] = {
+      delivered_email_at: new Date(Number.isFinite(receivedAt) ? receivedAt : Date.now()).toISOString(),
+    };
+    save();
+    return existing ? "removed" : "untracked";
+  });
 }
 
 export function removePackage(
@@ -213,14 +231,15 @@ export function removePackage(
   const upper = trackingNumber.trim().toUpperCase();
   if (!upper) return { error: "tracking_number is required" };
 
-  const packages = loadPackages();
-  if (!packages[upper] || isTombstone(packages[upper])) {
-    return { error: `Package not found: ${upper}` };
-  }
+  return withPackageStore((packages, save) => {
+    if (!packages[upper] || isTombstone(packages[upper])) {
+      return { error: `Package not found: ${upper}` };
+    }
 
-  delete packages[upper];
-  savePackages(packages);
-  return { success: true, tracking_number: upper };
+    delete packages[upper];
+    save();
+    return { success: true, tracking_number: upper };
+  });
 }
 
 export function listPackages(): {

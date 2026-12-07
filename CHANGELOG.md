@@ -1,0 +1,7 @@
+# Changelog
+
+## 1.0.6
+
+- Serialize package store writes across the Gateway and mail service, and write the store with owner-only permissions.
+- Document local pack installation and retire the npm publishing workflows.
+- Update the optional mail runtime to 1.1.2.

@@ -7,7 +7,10 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { join } from "node:path";
-import { mkdirSync, existsSync, unlinkSync, rmdirSync, writeFileSync, readFileSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
+import { spawn, execFile } from "node:child_process";
+import { once } from "node:events";
+import { promisify } from "node:util";
+import { mkdirSync, existsSync, unlinkSync, writeFileSync, readFileSync, readdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 
 // ---------------------------------------------------------------------------
 // Mock node:os so we can redirect homedir for storage tests
@@ -260,13 +263,7 @@ describe("package storage", () => {
   });
 
   afterEach(() => {
-    if (existsSync(jsonPath)) unlinkSync(jsonPath);
-    if (existsSync(openclawDir)) {
-      try { rmdirSync(openclawDir); } catch { /* ignore */ }
-    }
-    if (existsSync(testDir)) {
-      try { rmdirSync(testDir); } catch { /* ignore */ }
-    }
+    rmSync(testDir, { recursive: true, force: true });
   });
 
   it("adds and lists a package", async () => {
@@ -336,8 +333,51 @@ describe("package storage", () => {
   it("writes atomically without leaving temp files", async () => {
     const { addPackage } = await import("../src/lib/storage.js");
     addPackage("1Z999AA10123456784");
-    expect(readdirSync(openclawDir)).toEqual(["package_tracking.json"]);
+    expect(readdirSync(openclawDir).sort()).toEqual(["package_tracking.json", "package_tracking.json.lock"]);
+    expect(statSync(jsonPath).mode & 0o777).toBe(0o600);
     expect(JSON.parse(readFileSync(jsonPath, "utf-8"))).toHaveProperty("1Z999AA10123456784");
+  });
+  it("preserves both writers when a second process adds a package during a save", async () => {
+    const entry = new URL("../dist/index.js", import.meta.url).href;
+    const env = { ...process.env, HOME: testDir };
+    const first = spawn(process.execPath, ["--input-type=module", "--eval", `
+      import { existsSync, writeSync } from "node:fs";
+      import { addPackage } from ${JSON.stringify(entry)};
+      const delay = new Int32Array(new SharedArrayBuffer(4));
+      addPackage("1Z999AA10123456784", undefined, undefined, {
+        delay: { toJSON() {
+          writeSync(1, "saving");
+          const deadline = Date.now() + 1500;
+          while (!existsSync(process.env.HOME + "/second-ready") && Date.now() < deadline) {
+            Atomics.wait(delay, 0, 0, 10);
+          }
+          Atomics.wait(delay, 0, 0, 200);
+          return null;
+        } },
+      });
+    `], { env });
+    first.stderr.resume();
+    const firstExit = once(first, "close");
+    try {
+      await Promise.race([
+        once(first.stdout, "data"),
+        firstExit.then(([code]) => { throw new Error(`Writer exited before saving (code ${code})`); }),
+      ]);
+      await promisify(execFile)(process.execPath, ["--input-type=module", "--eval", `
+        import { writeFileSync } from "node:fs";
+        import { addPackage } from ${JSON.stringify(entry)};
+        writeFileSync(process.env.HOME + "/second-ready", "");
+        addPackage("1Z999AA10123457777");
+      `], { env, timeout: 4000 });
+      expect(await firstExit).toEqual([0, null]);
+      expect(Object.keys(JSON.parse(readFileSync(jsonPath, "utf8"))).sort()).toEqual([
+        "1Z999AA10123456784",
+        "1Z999AA10123457777",
+      ]);
+    } finally {
+      if (first.exitCode === null) first.kill();
+      await firstExit;
+    }
   });
 });
 
@@ -565,13 +605,7 @@ describe("mail action scanning priority", () => {
   });
 
   afterEach(() => {
-    if (existsSync(jsonPath)) unlinkSync(jsonPath);
-    if (existsSync(openclawDir)) {
-      try { rmdirSync(openclawDir); } catch { /* ignore */ }
-    }
-    if (existsSync(testDir)) {
-      try { rmdirSync(testDir); } catch { /* ignore */ }
-    }
+    rmSync(testDir, { recursive: true, force: true });
   });
 
   it("uses URL tracking results before free-text scanning", async () => {

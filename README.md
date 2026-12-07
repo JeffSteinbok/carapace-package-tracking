@@ -1,17 +1,21 @@
 # 🦞🐚📦 carapace-package-tracking
 
 [![CI](https://github.com/JeffSteinbok/carapace-package-tracking/actions/workflows/ci.yml/badge.svg)](https://github.com/JeffSteinbok/carapace-package-tracking/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/carapace-package-tracking?logo=npm)](https://www.npmjs.com/package/carapace-package-tracking)
 
-Package tracking plugin for [OpenClaw](https://github.com/JeffSteinbok/openclaw) — track packages across UPS, FedEx, and USPS with live carrier status.
+Package tracking plugin for [OpenClaw](https://github.com/JeffSteinbok/openclaw) — track packages across UPS, FedEx, and USPS with email-derived status and carrier tracking links.
 
 Built with [carapace-plugin-sdk](https://github.com/JeffSteinbok/carapace-plugin-sdk).
 
-## Install
+## Build a local pack
+
+Use Node.js 24 from a checkout of this repository.
 
 ```bash
-npm install carapace-package-tracking
+npm ci
+npm run deploy
 ```
+
+This builds `out/package-tracking.tgz`. See [Deploying a local build to OpenClaw](#deploying-a-local-build-to-openclaw) for the install command.
 
 ## Features
 
@@ -111,11 +115,11 @@ Every tool is also available as a standalone CLI after building:
 
 ```bash
 npm run build
-package-tracking --help
-package-tracking package-track --tracking-number 1Z999AA10123456784
-package-tracking package-add --tracking-number 1Z999AA10123456784 --label "Birthday gift"
-package-tracking package-list
-package-tracking package-scan --text "Your package 1Z999AA10123456784 has shipped!"
+node dist/bin/package-tracking.js --help
+node dist/bin/package-tracking.js package-track 1Z999AA10123456784
+node dist/bin/package-tracking.js package-add 1Z999AA10123456784 UPS "Birthday gift"
+node dist/bin/package-tracking.js package-list
+node dist/bin/package-tracking.js package-scan "Your package 1Z999AA10123456784 has shipped!"
 ```
 
 ## Deploying a local build to OpenClaw
@@ -135,19 +139,29 @@ package's production `dependencies`. What goes in the pack is controlled by
 `"files"` in `package.json`; the deploy script lists the packed files and
 refuses to deploy if `src/`, `tests/` or `node_modules/` end up in it.
 
+### Upgrade or roll back with writers paused
+
+Version 1.0.6 introduced a store lock. Earlier builds ignore it, so running
+old and new writers together can lose updates.
+
+1. Disable package mutations in the Gateway, pause incoming work for every
+   mail webhook worker that loads the package action, and pause scheduled
+   jobs and manual CLI writes. Let active calls, webhook work, and CLI
+   processes finish, then stop the mail workers so they unload the action.
+2. With writers paused, install the same target pack for the Gateway, every
+   mail worker, and every CLI job. Keep the prior pack available for rollback.
+3. Confirm the Gateway has reloaded the target version and every mail worker
+   and CLI job points to that same build. Start the mail workers with intake
+   still paused and verify they loaded the target action. Resume Gateway
+   mutations, mail intake, and CLI jobs only after every writer is verified.
+
+Follow the same sequence when rolling back. If a writer cannot be paused,
+drained, or verified, keep writes paused and resolve that before continuing.
+
 ## Storage
 
-Tracked packages are persisted to `~/.openclaw/package_tracking.json`, compatible with other OpenClaw tools.
+Tracked packages are persisted to `~/.openclaw/package_tracking.json`. The Gateway and mail service coordinate writes through `package_tracking.json.lock` in the same directory.
 
 ## License
 
 MIT
-
-## Releasing
-
-Merge the version change in a PR, then run the **Release** workflow from
-`main`. It runs CI and creates a draft GitHub release pointing at that commit.
-Review the draft notes and publish the release to trigger **Publish package**.
-
-Configure npm trusted publishing for `publish.yml` or supply a publish token
-as `NPM_TOKEN`. The workflow attaches provenance in either case.
