@@ -10,5 +10,7 @@ export default defineConfig([
       "src/mail-action.ts",
     ],
     dts: true,
+    target: "node24",
+    removeNodeProtocol: false,
   }),
 ]);
