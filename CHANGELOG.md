@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.7
+
+- Add optional mail-agent extraction for shipper, recipient, ETA, and status in new tracking alerts.
+
 ## 1.0.6
 
 - Serialize package store writes across the Gateway and mail service, and write the store with owner-only permissions.
