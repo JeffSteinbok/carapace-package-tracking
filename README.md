@@ -139,6 +139,21 @@ package's production `dependencies`. What goes in the pack is controlled by
 `"files"` in `package.json`; the deploy script lists the packed files and
 refuses to deploy if `src/`, `tests/` or `node_modules/` end up in it.
 
+### Optional shipment details in mail alerts
+
+Configure a mail rule action with `params.enrichment_agent` to enable enrichment.
+For example, `{"name":"detect_tracking","params":{"enrichment_agent":"mail","enrichment_model":"claude-cli/claude-haiku-5-5"}}`.
+Omit `enrichment_agent` for the basic alert. The default model is `claude-cli/claude-haiku-5-5`. The action requires a
+locally authenticated Claude CLI and runs the selected OpenClaw agent ID with
+tools disabled in a temporary workspace and state directory.
+
+The action calls the agent once per eligible single-shipment email, after
+adding the tracking number. Multi-shipment emails use the basic alert. It sends a bounded subject and up to
+12,000 characters of normalized message text to the model. The alert can include
+explicit shipper and recipient names, a calendar date for ETA, and shipping status
+from the email. Failed extraction falls back to the basic alert. The action
+does not refresh any carrier status through an API.
+
 ### Upgrade or roll back with writers paused
 
 Version 1.0.6 introduced a store lock. Earlier builds ignore it, so running

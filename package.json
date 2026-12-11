@@ -1,6 +1,6 @@
 {
   "name": "carapace-package-tracking",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "private": true,
   "description": "🦞🐚📦 Package tracking plugin for OpenClaw — UPS, FedEx, USPS",
   "repository": {
@@ -54,17 +54,18 @@
     "usps"
   ],
   "dependencies": {
-    "carapace-plugin-sdk": "^3.4.0"
+    "carapace-plugin-sdk": "^3.4.0",
+    "htmlparser2": "^10.1.0"
   },
   "optionalDependencies": {
     "carapace-mail-runtime": "1.1.2"
   },
   "devDependencies": {
+    "@sinclair/typebox": "^0.34.48",
     "@types/node": "^22",
     "tsup": "^8.3.0",
     "typescript": "^5.7",
-    "vitest": "^4.1.8",
-    "@sinclair/typebox": "^0.34.48"
+    "vitest": "^4.1.8"
   },
   "peerDependencies": {
     "openclaw": "^2026.4.23"

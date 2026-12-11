@@ -19,7 +19,7 @@ import type {
   ActionResult,
   MailEnvelope,
 } from "carapace-mail-runtime";
-import { detectCarrier } from "../lib/carriers.js";
+import { extractShipmentDetails } from "./shipment-details.js";
 import { addPackage, recordDeliveryEmail } from "../lib/storage.js";
 import { scanTextForTrackingNumbers, extractTrackingFromUrls } from "../lib/scanning.js";
 
@@ -247,7 +247,7 @@ export function buildDetectTrackingAction(options: {
 }): (ctx: ActionContext, params: Record<string, unknown>) => Promise<ActionResult[]> {
   const { accountLabelResolver } = options;
 
-  return async (ctx: ActionContext, _params: Record<string, unknown>): Promise<ActionResult[]> => {
+  return async (ctx: ActionContext, params: Record<string, unknown>): Promise<ActionResult[]> => {
     if (isDeliveryNotification(ctx.envelope.subject)) {
       const removed = await scanAndRemoveDelivered(ctx.envelope, {
         logger: ctx.logger,
@@ -264,15 +264,30 @@ export function buildDetectTrackingAction(options: {
       accountLabel: accountLabelResolver(ctx.envelope),
       logger: ctx.logger,
     });
+    const agent = params.enrichment_agent;
+    const model = params.enrichment_model;
+    const details = typeof agent === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(agent)
+      ? await extractShipmentDetails(ctx.envelope, added.map(({ trackingNumber }) => trackingNumber), agent,
+          typeof model === "string" ? model : undefined)
+      : new Map();
     const date = ctx.envelope.received_at
       ? new Date(ctx.envelope.received_at).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })
       : new Date().toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-    return added.map(({ trackingNumber, carrier }) => ({
-      kind: "message",
-      payload: {
-        message: `📦 New package tracked: ${trackingNumber}\n• Carrier: ${carrier}\n• From: ${ctx.envelope.sender_name || ctx.envelope.sender_email || "unknown"}\n• Subject: ${ctx.envelope.subject || "(no subject)"}\n• Date: ${date}`,
-      },
-    }));
+    return added.map(({ trackingNumber, carrier }) => {
+      const shipment = details.get(trackingNumber);
+      const fields = [
+        ["Shipper", shipment?.shipper],
+        ["Recipient", shipment?.recipient],
+        ["ETA", shipment?.eta],
+        ["Status", shipment?.status],
+      ].flatMap(([label, value]) => value ? [`\n• ${label}: ${value}`] : []).join("");
+      return {
+        kind: "message",
+        payload: {
+          message: `📦 New package tracked: ${trackingNumber}\n• Carrier: ${carrier}\n• From: ${ctx.envelope.sender_name || ctx.envelope.sender_email || "unknown"}\n• Subject: ${ctx.envelope.subject || "(no subject)"}\n• Date: ${date}${fields}`,
+        },
+      };
+    });
   };
 }
 
