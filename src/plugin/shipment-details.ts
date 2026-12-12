@@ -15,7 +15,7 @@ const BREAK_TAGS = new Set(["br", "div", "li", "p", "td", "th", "tr"]);
 const LABELED_TRACKING_NUMBER = /\b(?:(?:tracking|trk|waybill)(?:[ \t]+(?:number|no\.?|id|code|identifier))?|(?:shipment|package|parcel|consignment)[ \t]*(?:[ \t]+(?:number|no\.?|id|code|identifier)|#)|(?:fedex|ups|usps)[ \t]*(?:[ \t]+(?:number|no\.?|id)|#))[ \t]*[:#]?[ \t]*\n?[ \t]*(\d{12,34})\b/gi;
 
 const FIELDS = ["shipper", "recipient", "eta", "status"] as const;
-type ShipmentDetails = Record<(typeof FIELDS)[number], string | null>;
+export type ShipmentDetails = Record<(typeof FIELDS)[number], string | null>;
 
 function normalize(text: string): string {
   return text.replace(/\p{C}/gu, " ").replace(/\s+/gu, " ").trim();
@@ -56,7 +56,7 @@ function calendarDate(value: string): string {
 
 const MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
 
-function validDate(value: string, receivedAt: string | null | undefined): boolean {
+export function validDate(value: string, receivedAt: string | null | undefined): boolean {
   const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
   const numeric = /^(\d{1,2})\/(\d{1,2})(?:\/(\d{4}|\d{2}))?$/.exec(value);
   const named = /^(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2})(?:,? (\d{4}))?$/i.exec(value);

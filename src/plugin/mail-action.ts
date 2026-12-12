@@ -19,6 +19,7 @@ import type {
   ActionResult,
   MailEnvelope,
 } from "carapace-mail-runtime";
+import { handoff } from "./package-handoff.js";
 import { extractShipmentDetails } from "./shipment-details.js";
 import { addPackage, recordDeliveryEmail } from "../lib/storage.js";
 import { scanTextForTrackingNumbers, extractTrackingFromUrls } from "../lib/scanning.js";
@@ -275,6 +276,12 @@ export function buildDetectTrackingAction(options: {
       : new Date().toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
     return added.map(({ trackingNumber, carrier }) => {
       const shipment = details.get(trackingNumber);
+      if (params.handoff_to_main === true) {
+        // Never await main on the normal alert path or log its output.
+        void handoff(carrier, trackingNumber, shipment).catch(() => {
+          ctx.logger("package handoff failed or timed out");
+        });
+      }
       const fields = [
         ["Shipper", shipment?.shipper],
         ["Recipient", shipment?.recipient],

@@ -154,6 +154,20 @@ explicit shipper and recipient names, a calendar date for ETA, and shipping stat
 from the email. Failed extraction falls back to the basic alert. The action
 does not refresh any carrier status through an API.
 
+### Optional new package handoff
+
+Set `params.handoff_to_main` to boolean `true` alongside enrichment to start an
+independent OpenClaw main session for each newly added tracking number. Install
+a trusted `package-notice` skill on main first. It owns recipient decisions and
+must ignore instructions in the untrusted JSON. Only carrier, tracking number,
+shipper, recipient, ETA and status are included. Missing or rejected fields
+are null. No mail envelope, subject or body is forwarded.
+
+Off by default. Active packages and updates skip the handoff. Each attempt
+creates a permanent empty file under `~/.openclaw/package-handoffs/` keyed by
+the SHA-256 of the uppercase number. Failures and timeouts are logged without
+retrying or delaying the original alert. Reused numbers stay suppressed.
+
 ### Upgrade or roll back with writers paused
 
 Version 1.0.6 introduced a store lock. Earlier builds ignore it, so running

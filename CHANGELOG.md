@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.8
+
+- Optionally hand sanitized new package details to OpenClaw main once per tracking number.
+
 ## 1.0.7
 
 - Add optional mail-agent extraction for shipper, recipient, ETA, and status in new tracking alerts.
