@@ -1,6 +1,6 @@
 {
   "name": "carapace-package-tracking",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "private": true,
   "description": "🦞🐚📦 Package tracking plugin for OpenClaw — UPS, FedEx, USPS",
   "repository": {
